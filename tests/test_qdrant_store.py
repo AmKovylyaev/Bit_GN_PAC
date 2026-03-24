@@ -63,3 +63,42 @@ def test_both_collections_independent(store: QdrantMemoryStore) -> None:
 
     assert rules == ["rule A"]
     assert fmts == ["format B"]
+
+
+def test_ensure_collections_creates_both(store: QdrantMemoryStore) -> None:
+    store.ensure_collections()
+    names = [c.name for c in store.client.get_collections().collections]
+    assert "rules" in names
+    assert "response_format" in names
+
+
+def test_ensure_collections_idempotent(store: QdrantMemoryStore) -> None:
+    store.ensure_collections()
+    store.ensure_collections()
+    names = [c.name for c in store.client.get_collections().collections]
+    assert names.count("rules") == 1
+
+
+def test_clear_removes_data(store: QdrantMemoryStore) -> None:
+    store.add_rules(["rule X"])
+    store.add_response_format(["fmt Y"])
+    assert store.is_populated is True
+
+    store.clear()
+    assert store.is_populated is False
+    assert store.get_all_rules() == []
+    assert store.get_all_response_format() == []
+
+
+def test_clear_then_repopulate(store: QdrantMemoryStore) -> None:
+    store.add_rules(["old rule"])
+    store.clear()
+    store.add_rules(["new rule"])
+
+    rules = store.get_all_rules()
+    assert rules == ["new rule"]
+
+
+def test_clear_on_empty_store_is_safe(store: QdrantMemoryStore) -> None:
+    store.clear()
+    assert store.is_populated is False

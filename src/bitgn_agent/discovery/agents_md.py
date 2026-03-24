@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -107,24 +108,33 @@ class AgentsMdDiscovery:
             return ""
         return obs.raw_response.get("content", "")
 
-    def _extract_with_llm(self, content: str) -> AgentsMdExtraction:
+    def _extract_with_llm(self, content: str, retries: int = 3, base_delay: float = 10.0) -> AgentsMdExtraction:
         prompt = EXTRACTION_PROMPT.format(agents_md_content=content)
-        try:
-            response = self.llm.invoke(prompt)
-            text = response.content if hasattr(response, "content") else str(response)
-            text = text.strip()
-            if text.startswith("```"):
-                text = text.split("\n", 1)[1] if "\n" in text else text[3:]
-                text = text.rsplit("```", 1)[0]
-            data = json.loads(text)
-            extraction = AgentsMdExtraction(**data)
-        except Exception as exc:
-            logger.error("LLM extraction failed, treating entire content as one rule: %s", exc)
-            extraction = AgentsMdExtraction(
-                rules=[content.strip()],
-                response_format=[],
-                key_information=[],
-            )
+        last_exc: Exception | None = None
+        for attempt in range(1, retries + 1):
+            try:
+                response = self.llm.invoke(prompt)
+                text = response.content if hasattr(response, "content") else str(response)
+                text = text.strip()
+                if text.startswith("```"):
+                    text = text.split("\n", 1)[1] if "\n" in text else text[3:]
+                    text = text.rsplit("```", 1)[0]
+                data = json.loads(text)
+                return AgentsMdExtraction(**data)
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("LLM extraction attempt %d/%d failed: %s", attempt, retries, exc)
+                if attempt < retries and ("429" in str(exc) or "rate" in str(exc).lower()):
+                    delay = base_delay * (2 ** (attempt - 1))
+                    logger.info("Rate-limited, waiting %.1fs before extraction retry...", delay)
+                    time.sleep(delay)
+
+        logger.error("LLM extraction exhausted retries, treating entire content as one rule: %s", last_exc)
+        extraction = AgentsMdExtraction(
+            rules=[content.strip()],
+            response_format=[],
+            key_information=[],
+        )
 
         logger.info(
             "Extracted %d rule(s), %d format hint(s), %d key info(s)",

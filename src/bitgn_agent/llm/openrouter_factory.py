@@ -11,7 +11,7 @@ EMBED_MODEL = "nvidia/llama-nemotron-embed-vl-1b-v2:free"
 EMBED_DIM = 2048
 
 
-def build_openrouter_chat_model(model: str = "openai/gpt-oss-120b", temperature: float = 0.0):
+def build_openrouter_chat_model(model: str = "openai/gpt-oss-120b:free", temperature: float = 0.0):
     """Lazy factory for a LangChain ChatModel routed through OpenRouter."""
     try:
         from langchain_openai import ChatOpenAI
@@ -29,6 +29,12 @@ def build_openrouter_chat_model(model: str = "openai/gpt-oss-120b", temperature:
         temperature=temperature,
         base_url=OPENROUTER_BASE_URL,
         api_key=api_key,
+        max_retries=2,
+        request_timeout=120,
+        default_headers={
+            "HTTP-Referer": "https://github.com/bitgn-agent",
+            "X-Title": "bitgn-agent",
+        },
     )
 
 
@@ -51,7 +57,14 @@ def build_openrouter_embedder(
     if not api_key:
         raise RuntimeError("OPENROUTER_API_KEY is not set")
 
-    client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=api_key)
+    client = OpenAI(
+        base_url=OPENROUTER_BASE_URL,
+        api_key=api_key,
+        default_headers={
+            "HTTP-Referer": "https://github.com/bitgn-agent",
+            "X-Title": "bitgn-agent",
+        },
+    )
 
     def _embed(texts: list[str]) -> list[list[float]]:
         response = client.embeddings.create(model=model, input=texts)

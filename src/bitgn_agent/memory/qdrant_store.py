@@ -29,10 +29,13 @@ EmbedFn = Callable[[list[str]], list[list[float]]]
 
 
 class QdrantMemoryStore:
-    """In-memory Qdrant store with two collections.
+    """Qdrant-backed store with two collections.
 
     * ``rules``           – behavioural rules / constraints extracted from AGENTS.md
     * ``response_format`` – instructions on how the final answer should be shaped
+
+    Supports both **in-memory** mode (default, for tests) and **external** Qdrant
+    (pass *url* to connect to a running instance, e.g. from Docker).
 
     If *embed_fn* is provided it is used to produce real semantic vectors
     (e.g. from OpenRouter Nemotron Embed).  Otherwise a deterministic hash
@@ -40,41 +43,100 @@ class QdrantMemoryStore:
     not meaningful for nearest-neighbour search.
     """
 
-    def __init__(self, embed_fn: EmbedFn | None = None) -> None:
-        self.client = QdrantClient(":memory:")
+    def __init__(
+        self,
+        url: str | None = None,
+        api_key: str | None = None,
+        embed_fn: EmbedFn | None = None,
+    ) -> None:
+        if url:
+            self.client = QdrantClient(url=url, api_key=api_key or None)
+            logger.info("Connected to external Qdrant at %s", url)
+        else:
+            self.client = QdrantClient(":memory:")
+            logger.info("Using in-memory Qdrant")
+
         self._embed_fn = embed_fn
         self._vector_size: int | None = None
         self._rules_populated = False
         self._format_populated = False
 
+
     def _embed(self, texts: list[str]) -> list[list[float]]:
         if self._embed_fn is not None:
-            vectors = self._embed_fn(texts)
-            if self._vector_size is None and vectors:
-                self._vector_size = len(vectors[0])
-                logger.info("Detected embedding dimension: %d", self._vector_size)
-            return vectors
+            try:
+                vectors = self._embed_fn(texts)
+                if self._vector_size is None and vectors:
+                    self._vector_size = len(vectors[0])
+                    logger.info("Detected embedding dimension: %d", self._vector_size)
+                return vectors
+            except Exception as exc:
+                logger.warning("Embedder failed, falling back to hash vectors: %s", exc)
+                self._embed_fn = None
         return [_hash_vector(t) for t in texts]
 
     def _get_vector_size(self) -> int:
         if self._vector_size is not None:
             return self._vector_size
         if self._embed_fn is not None:
-            probe = self._embed_fn(["probe"])
-            self._vector_size = len(probe[0])
-            return self._vector_size
+            try:
+                probe = self._embed_fn(["probe"])
+                self._vector_size = len(probe[0])
+                return self._vector_size
+            except Exception as exc:
+                logger.warning("Embedder probe failed, using hash vector size: %s", exc)
+                self._embed_fn = None
         return HASH_VECTOR_SIZE
+
 
     def _ensure_collection(self, name: str) -> None:
         collections = [c.name for c in self.client.get_collections().collections]
         if name not in collections:
-            self.client.create_collection(
-                collection_name=name,
-                vectors_config=models.VectorParams(
-                    size=self._get_vector_size(),
-                    distance=models.Distance.COSINE,
-                ),
-            )
+            try:
+                self.client.create_collection(
+                    collection_name=name,
+                    vectors_config=models.VectorParams(
+                        size=self._get_vector_size(),
+                        distance=models.Distance.COSINE,
+                    ),
+                )
+            except Exception as exc:
+                if "already exists" in str(exc):
+                    logger.debug("Collection '%s' was created concurrently, ignoring", name)
+                else:
+                    raise
+
+    def _collection_has_points(self, name: str) -> bool:
+        try:
+            info = self.client.get_collection(name)
+            return (info.points_count or 0) > 0
+        except Exception:
+            return False
+
+    def ensure_collections(self) -> None:
+        """Pre-create both collections (called on startup / Docker init)."""
+        self._ensure_collection(RULES_COLLECTION)
+        self._ensure_collection(RESPONSE_FORMAT_COLLECTION)
+        if not self._rules_populated and self._collection_has_points(RULES_COLLECTION):
+            self._rules_populated = True
+            logger.info("Detected existing rules in Qdrant")
+        if not self._format_populated and self._collection_has_points(RESPONSE_FORMAT_COLLECTION):
+            self._format_populated = True
+            logger.info("Detected existing response_format data in Qdrant")
+        logger.info("Ensured Qdrant collections exist")
+
+    def clear(self) -> None:
+        """Drop and recreate both collections (used before daily refresh)."""
+        for name in (RULES_COLLECTION, RESPONSE_FORMAT_COLLECTION):
+            try:
+                self.client.delete_collection(name)
+            except Exception:
+                pass
+        self._rules_populated = False
+        self._format_populated = False
+        self.ensure_collections()
+        logger.info("Cleared and recreated Qdrant collections")
+
 
     def _upsert_documents(self, collection: str, documents: list[str]) -> None:
         self._ensure_collection(collection)
@@ -105,6 +167,7 @@ class QdrantMemoryStore:
             "Stored %d format hint(s) in Qdrant collection '%s'",
             len(formats), RESPONSE_FORMAT_COLLECTION,
         )
+
 
     def _scroll_all(self, collection: str) -> list[str]:
         records, _ = self.client.scroll(

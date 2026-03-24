@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any
 
 from langchain_core.output_parsers import PydanticOutputParser
@@ -91,13 +92,15 @@ class LLMPlanner(Planner):
 
     def __init__(
         self,
-        model_name: str = "openai/gpt-4.1-mini",
+        model_name: str = "openai/gpt-oss-120b:free",
         temperature: float = 0.0,
-        max_retries: int = 2,
+        max_retries: int = 4,
+        retry_base_delay: float = 5.0,
     ) -> None:
         self.llm = build_openrouter_chat_model(model=model_name, temperature=temperature)
         self.parser = PydanticOutputParser(pydantic_object=AgentStep)
         self.max_retries = max_retries
+        self.retry_base_delay = retry_base_delay
 
     def _build_prompt(self, state: EpisodeState) -> ChatPromptTemplate:
         system = SYSTEM_PROMPT
@@ -131,6 +134,11 @@ class LLMPlanner(Planner):
             "max_steps": state.max_steps,
         }
 
+    @staticmethod
+    def _is_rate_limit(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "429" in msg or "rate limit" in msg or "rate-limited" in msg
+
     def plan(self, state: EpisodeState) -> AgentStep:
         prompt = self._build_prompt(state)
         chain = prompt | self.llm | self.parser
@@ -145,6 +153,11 @@ class LLMPlanner(Planner):
             except Exception as exc:
                 last_error = exc
                 logger.warning("LLMPlanner parse attempt %d/%d failed: %s", attempt, self.max_retries, exc)
+
+                if attempt < self.max_retries and self._is_rate_limit(exc):
+                    delay = self.retry_base_delay * (2 ** (attempt - 1))
+                    logger.info("Rate-limited, waiting %.1fs before retry...", delay)
+                    time.sleep(delay)
 
         logger.error("LLMPlanner exhausted retries, using fallback. Last error: %s", last_error)
         return self._fallback(state)
@@ -170,32 +183,79 @@ class LLMPlanner(Planner):
             logger.warning("Reformat failed, using original draft: %s", exc)
             return draft
 
+    _SAFE_FALLBACK_TOOLS_INITIAL = [
+        ("outline", {"path": "/"}),
+        ("list", {"path": "/"}),
+    ]
+
+    @staticmethod
+    def _extract_file_paths(state: EpisodeState) -> list[str]:
+        """Pull file paths from previous tool observations."""
+        import re
+        paths: list[str] = []
+        for entry in state.history:
+            summary = entry.observation_summary or ""
+            paths.extend(re.findall(r"(/[\w./_-]+\.[\w]+)", summary))
+            if entry.tool_args:
+                for val in entry.tool_args.values():
+                    if isinstance(val, str) and "/" in val and "." in val:
+                        paths.append(val)
+        return list(dict.fromkeys(paths))
+
     @staticmethod
     def _fallback(state: EpisodeState) -> AgentStep:
-        if not state.history:
-            tool_names = state.tool_names()
-            if tool_names:
-                first_tool = sorted(tool_names)[0]
+        tool_names = state.tool_names()
+        used_tools = {e.tool_name for e in state.history if e.tool_name}
+
+        if tool_names:
+            for name, args in LLMPlanner._SAFE_FALLBACK_TOOLS_INITIAL:
+                if name in tool_names and name not in used_tools:
+                    return AgentStep(
+                        current_state="LLM unavailable; falling back to safe tool",
+                        remaining_work=["collect evidence", "respond"],
+                        thought_summary=f"Parsing failed — invoking '{name}' to gather initial evidence.",
+                        action_type=ActionType.TOOL,
+                        tool_call=ToolCall(tool_name=name, tool_args=args),
+                        grounding=["fallback"],
+                        confidence=0.3,
+                    )
+
+            if "read" in tool_names and "read" not in used_tools:
+                file_paths = LLMPlanner._extract_file_paths(state)
+                if file_paths:
+                    return AgentStep(
+                        current_state="LLM unavailable; reading discovered file",
+                        remaining_work=["respond"],
+                        thought_summary=f"Parsing failed — reading '{file_paths[0]}'.",
+                        action_type=ActionType.TOOL,
+                        tool_call=ToolCall(tool_name="read", tool_args={"path": file_paths[0]}),
+                        grounding=["fallback"],
+                        confidence=0.3,
+                    )
+
+            if "search" in tool_names and "search" not in used_tools:
+                query = state.task_prompt.split()[:3]
+                pattern = ".*".join(query) if query else ".*"
                 return AgentStep(
-                    current_state="LLM output unparseable; falling back to first available tool",
-                    remaining_work=["collect evidence", "respond"],
-                    thought_summary="Parsing failed — invoking first tool to gather initial evidence.",
+                    current_state="LLM unavailable; searching for relevant content",
+                    remaining_work=["respond"],
+                    thought_summary=f"Parsing failed — searching with pattern derived from task.",
                     action_type=ActionType.TOOL,
-                    tool_call=ToolCall(tool_name=first_tool, tool_args={}),
+                    tool_call=ToolCall(tool_name="search", tool_args={"pattern": pattern}),
                     grounding=["fallback"],
-                    confidence=0.3,
+                    confidence=0.25,
                 )
 
-        grounding = list({e.tool_name for e in state.history if e.tool_name})
-        observations = " | ".join(
-            e.observation_summary for e in state.history if e.observation_summary
+        grounding = list(used_tools) if used_tools else ["fallback"]
+        observations = "\n".join(
+            f"[{e.tool_name}] {e.observation_summary}" for e in state.history if e.observation_summary
         )
         return AgentStep(
-            current_state="LLM output unparseable; forcing response from collected evidence",
+            current_state="LLM unavailable; responding with collected evidence",
             remaining_work=[],
             thought_summary="Parsing failed — compiling best-effort answer from observations.",
             action_type=ActionType.RESPOND,
-            final_response=observations or "Unable to determine answer from available evidence.",
+            final_response=observations or "LLM is temporarily unavailable (rate-limited). Please try again in a minute.",
             grounding=grounding,
             confidence=0.2,
         )

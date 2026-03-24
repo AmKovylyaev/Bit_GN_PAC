@@ -1,0 +1,26 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+  agent:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY}"
+      QDRANT_URL: "http://qdrant:6333"
+      WORKSPACE_PATH: "${WORKSPACE_PATH:-/app/testing_workspace}"
+      LLM_MODEL: "${LLM_MODEL:-openai/gpt-oss-120b:free}"
+      SYNC_CRON: "${SYNC_CRON:-0 3 * * *}"
+    depends_on:
+      - qdrant
+    restart: unless-stopped
+
+volumes:
+  qdrant_data:
