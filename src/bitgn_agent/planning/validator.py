@@ -47,4 +47,30 @@ class StepValidator:
                     feedback="Do not answer before collecting evidence through tools.",
                 )
 
+            if state.response_format_hints:
+                fmt_feedback = self._check_response_format(step, state.response_format_hints)
+                if fmt_feedback:
+                    return ValidationResult(
+                        approved=False,
+                        reason="response_format_violation",
+                        feedback=fmt_feedback,
+                    )
+
         return ValidationResult(approved=True, reason="approved")
+
+    @staticmethod
+    def _check_response_format(step: AgentStep, hints: list[str]) -> str | None:
+        response = (step.final_response or "").strip()
+        if not response:
+            return "final_response is empty but response_format rules require content."
+
+        if not step.grounding:
+            for hint in hints:
+                lower = hint.lower()
+                if "ground" in lower or "reference" in lower or "ref" in lower:
+                    return (
+                        "Response format requires grounding references but none were provided. "
+                        f"Format rule: {hint!r}"
+                    )
+
+        return None

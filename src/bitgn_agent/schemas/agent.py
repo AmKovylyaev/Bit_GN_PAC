@@ -75,6 +75,8 @@ class EpisodeState(BaseModel):
     done: bool = False
     final_response: str | None = None
     max_steps: int = 12
+    injected_rules: list[str] = Field(default_factory=list)
+    response_format_hints: list[str] = Field(default_factory=list)
 
     def tool_names(self) -> set[str]:
         return {tool["name"] for tool in self.available_tools}

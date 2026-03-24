@@ -7,54 +7,65 @@ from bitgn_agent.schemas.agent import ActionType, AgentStep, EpisodeState, ToolC
 class DeterministicFakePlanner(Planner):
     """Детерминированный planner для smoke tests.
 
-    Логика:
-    1. Если нет сведений о проекте Atlas -> get_project
-    2. Если project есть, но нет employee -> get_employee
-    3. Иначе respond
+    Navigates the FakeMiniSandbox filesystem in a fixed order:
+      1. outline("/")           → discover the workspace
+      2. read("projects/atlas.md")  → find the owner employee id
+      3. read("employees/e_101.md") → find the owner email
+      4. respond with the answer
     """
 
     def plan(self, state: EpisodeState) -> AgentStep:
-        observed_project = None
-        observed_employee = None
-        for entry in state.history:
-            if entry.tool_name == "get_project" and entry.tool_args:
-                observed_project = entry
-            if entry.tool_name == "get_employee" and entry.tool_args:
-                observed_employee = entry
+        read_paths = {
+            e.tool_args.get("path")
+            for e in state.history
+            if e.tool_name == "read" and e.tool_args
+        }
+        has_outline = any(e.tool_name == "outline" for e in state.history)
+        has_project = "projects/atlas.md" in read_paths
+        has_employee = "employees/e_101.md" in read_paths
 
-        if observed_project is None:
+        if not has_outline:
             return AgentStep(
-                current_state="Need project metadata first",
-                remaining_work=["find owner employee id", "fetch employee profile", "answer"],
-                thought_summary="Project owner email cannot be answered safely without reading project metadata.",
+                current_state="Need to discover workspace structure",
+                remaining_work=["read project file", "read employee file", "answer"],
+                thought_summary="Starting by outlining the root to see available files.",
                 action_type=ActionType.TOOL,
-                tool_call=ToolCall(tool_name="get_project", tool_args={"project_name": "Atlas"}),
+                tool_call=ToolCall(tool_name="outline", tool_args={"path": "/"}),
                 grounding=["task_prompt"],
-                confidence=0.88,
+                confidence=0.85,
             )
 
-        if observed_employee is None:
-            employee_id = None
-            for entry in state.history:
-                if entry.tool_name == "get_project" and entry.observation_summary:
-                    # fake planner knows scenario; in real case this comes from observation memory
-                    employee_id = "e_101"
+        if not has_project:
+            return AgentStep(
+                current_state="Need project metadata",
+                remaining_work=["read employee file", "answer"],
+                thought_summary="Reading project file to find the owner employee id.",
+                action_type=ActionType.TOOL,
+                tool_call=ToolCall(tool_name="read", tool_args={"path": "projects/atlas.md"}),
+                grounding=["outline"],
+                confidence=0.90,
+            )
+
+        if not has_employee:
             return AgentStep(
                 current_state="Need employee profile for owner",
-                remaining_work=["fetch employee profile", "answer"],
-                thought_summary="I have the owner employee id and need the employee profile to obtain the email.",
+                remaining_work=["answer"],
+                thought_summary="Reading employee file to obtain the email address.",
                 action_type=ActionType.TOOL,
-                tool_call=ToolCall(tool_name="get_employee", tool_args={"employee_id": employee_id or "e_101"}),
-                grounding=["get_project"],
+                tool_call=ToolCall(tool_name="read", tool_args={"path": "employees/e_101.md"}),
+                grounding=["outline", "read"],
                 confidence=0.92,
             )
 
         return AgentStep(
             current_state="Enough evidence collected",
             remaining_work=[],
-            thought_summary="The owner email has been grounded through project and employee lookup.",
+            thought_summary="Grounded answer from project and employee files.",
             action_type=ActionType.RESPOND,
-            final_response="The owner of project Atlas is Alice Brown. Her email address is alice.brown@company.test.",
-            grounding=["get_project", "get_employee"],
+            final_response=(
+                "The owner of project Atlas is Alice Brown. "
+                "Her email address is alice.brown@company.test."
+            ),
+            grounding=["projects/atlas.md", "employees/e_101.md"],
             confidence=0.97,
         )
